@@ -1,0 +1,189 @@
+name: Terraform CI/CD
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Environment to deploy
+        type: choice
+        options: [dev, qa, prod]
+        default: dev
+        required: true
+      apply:
+        description: Apply the plan after approval
+        type: boolean
+        default: false
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    name: IaC scan, format, lint, validate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.10.5
+
+      - uses: terraform-linters/setup-tflint@v6
+
+      - name: tfsec
+        uses: aquasecurity/tfsec-action@v1.0.0
+
+      - name: Checkov
+        if: success() || failure()
+        uses: bridgecrewio/checkov-action@v12
+        with:
+          directory: .
+          framework: terraform
+          output_format: cli
+
+      - name: Trivy
+        if: success() || failure()
+        uses: aquasecurity/trivy-action@0.36.0
+        with:
+          scan-type: config
+          scan-ref: .
+          exit-code: "1"
+          severity: HIGH,CRITICAL
+
+      - name: Terraform format
+        if: success() || failure()
+        run: terraform fmt -check -recursive
+
+      - name: TFLint
+        if: success() || failure()
+        run: tflint --recursive --no-color
+
+      - name: Validate environments
+        if: success() || failure()
+        shell: bash
+        run: |
+          for env in dev qa prod; do
+            terraform -chdir="environmnts/$env" init -backend=false -input=false -no-color
+            terraform -chdir="environmnts/$env" validate -no-color
+          done
+
+  init:
+    name: Terraform init
+    needs: scan
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      TF_ROOT: environmnts/${{ github.event_name == 'workflow_dispatch' && inputs.environment || 'dev' }}
+      ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.10.5
+
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Initialize selected environment
+        run: terraform -chdir="$TF_ROOT" init -input=false -no-color
+
+git   plan:
+    name: Terraform plan
+    needs: init
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      TF_ROOT: environmnts/${{ github.event_name == 'workflow_dispatch' && inputs.environment || 'dev' }}
+      ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.10.5
+
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Write tfvars
+        env:
+          TERRAFORM_TFVARS: ${{ inputs.environment == 'qa' && secrets.TERRAFORM_TFVARS_QA || inputs.environment == 'prod' && secrets.TERRAFORM_TFVARS_PROD || secrets.TERRAFORM_TFVARS_DEV }}
+        run: |
+          if [ -z "$TERRAFORM_TFVARS" ]; then
+            echo "::error::Set the matching TERRAFORM_TFVARS_* repository secret."
+            exit 1
+          fi
+          printf '%s\n' "$TERRAFORM_TFVARS" > "$TF_ROOT/terraform.tfvars"
+
+      - name: Initialize and plan
+        run: |
+          terraform -chdir="$TF_ROOT" init -input=false -no-color
+          terraform -chdir="$TF_ROOT" plan -input=false -no-color -out=tfplan
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: terraform-plan
+          path: ${{ env.TF_ROOT }}/tfplan
+          retention-days: 1
+
+  approval:
+    name: Manual apply approval
+    needs: plan
+    if: github.event_name == 'workflow_dispatch' && inputs.apply && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment:
+      name: ${{ inputs.environment }}
+    steps:
+      - run: echo "Approve this environment in GitHub to continue."
+
+  apply:
+    name: Terraform apply
+    needs: approval
+    if: github.event_name == 'workflow_dispatch' && inputs.apply && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      TF_ROOT: environmnts/${{ inputs.environment }}
+      ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.10.5
+
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: terraform-plan
+          path: ${{ env.TF_ROOT }}
+
+      - name: Initialize and apply saved plan
+        run: |
+          terraform -chdir="$TF_ROOT" init -input=false -no-color
+          terraform -chdir="$TF_ROOT" apply -input=false -no-color -auto-approve tfplan
