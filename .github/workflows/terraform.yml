@@ -22,6 +22,9 @@ on:
 permissions:
   contents: read
 
+env:
+  TF_ROOT: environmnts/${{ inputs.environment || 'dev' }}
+
 jobs:
   scan:
     name: IaC scan, format, lint, validate
@@ -48,7 +51,7 @@ jobs:
 
       - name: Trivy
         if: success() || failure()
-        uses: aquasecurity/trivy-action@0.36.0
+        uses: aquasecurity/trivy-action@0.28.0
         with:
           scan-type: config
           scan-ref: .
@@ -80,8 +83,10 @@ jobs:
     permissions:
       contents: read
       id-token: write
+    defaults:
+      run:
+        working-directory: ${{ env.TF_ROOT }}
     env:
-      TF_ROOT: environmnts/${{ github.event_name == 'workflow_dispatch' && inputs.environment || 'dev' }}
       ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
     steps:
       - uses: actions/checkout@v4
@@ -97,9 +102,9 @@ jobs:
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
       - name: Initialize selected environment
-        run: terraform -chdir="$TF_ROOT" init -input=false -no-color
+        run: terraform init -input=false -no-color
 
-git   plan:
+  plan:
     name: Terraform plan
     needs: init
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
@@ -107,8 +112,10 @@ git   plan:
     permissions:
       contents: read
       id-token: write
+    defaults:
+      run:
+        working-directory: ${{ env.TF_ROOT }}
     env:
-      TF_ROOT: environmnts/${{ github.event_name == 'workflow_dispatch' && inputs.environment || 'dev' }}
       ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
     steps:
       - uses: actions/checkout@v4
@@ -131,12 +138,12 @@ git   plan:
             echo "::error::Set the matching TERRAFORM_TFVARS_* repository secret."
             exit 1
           fi
-          printf '%s\n' "$TERRAFORM_TFVARS" > "$TF_ROOT/terraform.tfvars"
+          printf '%s\n' "$TERRAFORM_TFVARS" > terraform.tfvars
 
       - name: Initialize and plan
         run: |
-          terraform -chdir="$TF_ROOT" init -input=false -no-color
-          terraform -chdir="$TF_ROOT" plan -input=false -no-color -out=tfplan
+          terraform init -input=false -no-color
+          terraform plan -input=false -no-color -out=tfplan
 
       - uses: actions/upload-artifact@v4
         with:
@@ -162,8 +169,10 @@ git   plan:
     permissions:
       contents: read
       id-token: write
+    defaults:
+      run:
+        working-directory: ${{ env.TF_ROOT }}
     env:
-      TF_ROOT: environmnts/${{ inputs.environment }}
       ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
     steps:
       - uses: actions/checkout@v4
@@ -185,5 +194,5 @@ git   plan:
 
       - name: Initialize and apply saved plan
         run: |
-          terraform -chdir="$TF_ROOT" init -input=false -no-color
-          terraform -chdir="$TF_ROOT" apply -input=false -no-color -auto-approve tfplan
+          terraform init -input=false -no-color
+          terraform apply -input=false -no-color -auto-approve tfplan
